@@ -284,7 +284,21 @@ CC Switch は「最小限の介入」という設計原則に従っています�
 
 ### Windows ユーザー
 
-[Releases](../../releases) ページから最新版の `CC-Switch-v{version}-Windows.msi` インストーラー、またはポータブル版 `CC-Switch-v{version}-Windows-Portable.zip` をダウンロード。
+**方法 1：WinGet でインストール（推奨）**
+
+```bash
+winget install -e --id farion1231.CC-Switch
+```
+
+アップデート：
+
+```bash
+winget upgrade -e --id farion1231.CC-Switch
+```
+
+**方法 2：手動ダウンロード**
+
+[Releases](https://github.com/farion1231/cc-switch/releases) ページから最新版の `CC-Switch-v{version}-Windows.msi` インストーラー、またはポータブル版 `CC-Switch-v{version}-Windows-Portable.zip` をダウンロード。
 
 ### macOS ユーザー
 
