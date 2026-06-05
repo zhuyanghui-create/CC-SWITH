@@ -9,6 +9,11 @@ use super::codex_chat_common::{
     response_function_call_item, response_function_call_item_with_namespace,
     split_leading_think_block,
 };
+use super::codex_custom_tools::{
+    custom_tool_arguments_from_chat_value, custom_tool_arguments_from_response_input,
+    custom_tool_chat_description, custom_tool_input_description,
+    custom_tool_input_from_chat_arguments, CUSTOM_TOOL_INPUT_FIELD,
+};
 use crate::provider::CodexChatReasoningConfig;
 use crate::proxy::{
     error::ProxyError,
@@ -38,10 +43,7 @@ const EXTRA_CHAT_PASSTHROUGH_FIELDS: &[&str] = &[
 ];
 
 const TOOL_SEARCH_PROXY_NAME: &str = "tool_search";
-const CUSTOM_TOOL_INPUT_FIELD: &str = "input";
 const CHAT_TOOL_NAME_MAX_LEN: usize = 64;
-const CUSTOM_TOOL_INPUT_DESCRIPTION: &str = "Raw string input for the original custom tool. Preserve formatting exactly and follow the original tool definition embedded in the description.";
-const CUSTOM_TOOL_PRESERVED_METADATA_HEADING: &str = "Original tool definition:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodexToolKind {
@@ -134,7 +136,8 @@ impl CodexToolContext {
         let Some(name) = responses_tool_name(tool) else {
             return;
         };
-        let description = json!(responses_custom_tool_description(tool));
+        let description = custom_tool_chat_description(&name, tool);
+        let input_description = custom_tool_input_description(&name);
         let chat_tool = json!({
             "type": "function",
             "function": {
@@ -145,10 +148,11 @@ impl CodexToolContext {
                     "properties": {
                         CUSTOM_TOOL_INPUT_FIELD: {
                             "type": "string",
-                            "description": CUSTOM_TOOL_INPUT_DESCRIPTION
+                            "description": input_description
                         }
                     },
-                    "required": [CUSTOM_TOOL_INPUT_FIELD]
+                    "required": [CUSTOM_TOOL_INPUT_FIELD],
+                    "additionalProperties": false
                 }
             }
         });
@@ -632,18 +636,29 @@ fn append_responses_item_as_chat_message(
                 last_assistant_index,
             );
             let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
-            let output = match item.get("output") {
-                Some(Value::String(s)) => canonicalize_json_string_if_parseable(s),
-                Some(v) => canonical_json_string(v),
-                None => String::new(),
-            };
+            let output = tool_output_content_for_chat(item);
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call_id,
                 "content": output
             }));
         }
-        Some("custom_tool_call_output") | Some("tool_search_output") => {
+        Some("custom_tool_call_output") => {
+            flush_pending_tool_calls(
+                messages,
+                pending_tool_calls,
+                pending_reasoning,
+                last_assistant_index,
+            );
+            let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+            let output = tool_output_content_for_chat(item);
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": output
+            }));
+        }
+        Some("tool_search_output") => {
             flush_pending_tool_calls(
                 messages,
                 pending_tool_calls,
@@ -695,6 +710,14 @@ fn append_responses_item_as_chat_message(
     }
 
     Ok(())
+}
+
+fn tool_output_content_for_chat(item: &Value) -> String {
+    match item.get("output") {
+        Some(Value::String(s)) => canonicalize_json_string_if_parseable(s),
+        Some(v) => canonical_json_string(v),
+        None => String::new(),
+    }
 }
 
 fn flush_pending_tool_calls(
@@ -1028,22 +1051,6 @@ fn responses_tool_name(tool: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
-fn responses_custom_tool_description(tool: &Value) -> String {
-    let mut description = String::new();
-    description.push_str(CUSTOM_TOOL_PRESERVED_METADATA_HEADING);
-    description.push_str("\n```json\n");
-    description.push_str(&serialize_tool_definition_for_description(tool));
-    description.push_str("\n```");
-    description
-}
-
-fn serialize_tool_definition_for_description(tool: &Value) -> String {
-    // Keep the embedded definition compact to reduce tool-description token
-    // overhead for chat-only upstreams, while remaining stable across map
-    // storage order.
-    canonical_json_string(tool)
-}
-
 fn responses_function_tool_to_chat_tool(tool: &Value, chat_name: &str) -> Option<Value> {
     if tool.get("type").and_then(|v| v.as_str()) != Some("function") {
         return None;
@@ -1112,14 +1119,14 @@ fn responses_custom_tool_call_to_chat_tool_call(item: &Value) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let input = item.get("input").cloned().unwrap_or_else(|| json!(""));
+    let arguments = custom_tool_arguments_from_response_input(item.get("input"));
 
     json!({
         "id": call_id,
         "type": "function",
         "function": {
             "name": name,
-            "arguments": canonical_json_string(&json!({ CUSTOM_TOOL_INPUT_FIELD: input }))
+            "arguments": arguments
         }
     })
 }
@@ -1382,7 +1389,8 @@ fn chat_tool_call_to_response_item(
         .unwrap_or_else(|| format!("call_{index}"));
     let function = tool_call.get("function").unwrap_or(&Value::Null);
     let name = function.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let arguments = canonicalize_tool_arguments(function.get("arguments"));
+    let arguments =
+        canonicalize_chat_arguments_for_tool(name, function.get("arguments"), tool_context);
 
     let item_id = response_tool_call_item_id_from_chat_name(&call_id, name, tool_context);
     response_tool_call_item_from_chat_name(
@@ -1410,7 +1418,8 @@ fn chat_legacy_function_call_to_response_item(
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let arguments = canonicalize_tool_arguments(function_call.get("arguments"));
+    let arguments =
+        canonicalize_chat_arguments_for_tool(name, function_call.get("arguments"), tool_context);
 
     let item_id = response_tool_call_item_id_from_chat_name(call_id, name, tool_context);
     response_tool_call_item_from_chat_name(
@@ -1422,6 +1431,18 @@ fn chat_legacy_function_call_to_response_item(
         reasoning,
         tool_context,
     )
+}
+
+fn canonicalize_chat_arguments_for_tool(
+    chat_name: &str,
+    arguments: Option<&Value>,
+    tool_context: &CodexToolContext,
+) -> String {
+    if tool_context.is_custom_tool_chat_name(chat_name) {
+        custom_tool_arguments_from_chat_value(arguments)
+    } else {
+        canonicalize_tool_arguments(arguments)
+    }
 }
 
 pub(crate) fn response_tool_call_item_id_from_chat_name(
@@ -1493,7 +1514,7 @@ fn response_custom_tool_call_item(
     arguments: &str,
     reasoning: Option<&str>,
 ) -> Value {
-    let input = custom_tool_input_from_chat_arguments(arguments);
+    let input = custom_tool_input_from_chat_arguments(name, arguments);
     let mut item = json!({
         "id": item_id,
         "type": "custom_tool_call",
@@ -1514,20 +1535,6 @@ fn parse_tool_arguments_object(arguments: &str) -> Value {
         .ok()
         .filter(|value| value.is_object())
         .unwrap_or_else(|| json!({ "query": arguments }))
-}
-
-pub(crate) fn custom_tool_input_from_chat_arguments(arguments: &str) -> String {
-    if arguments.trim().is_empty() {
-        return String::new();
-    }
-    match serde_json::from_str::<Value>(arguments) {
-        Ok(Value::Object(obj)) => obj
-            .get(CUSTOM_TOOL_INPUT_FIELD)
-            .and_then(|value| value.as_str())
-            .unwrap_or(arguments)
-            .to_string(),
-        _ => arguments.to_string(),
-    }
 }
 
 pub(crate) fn chat_usage_to_responses_usage(usage: Option<&Value>) -> Value {
@@ -1886,7 +1893,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_request_to_chat_preserves_custom_tool_metadata_in_description() {
+    fn responses_request_to_chat_enriches_apply_patch_description() {
         let input = json!({
             "model": "gpt-5.4",
             "tools": [{
@@ -1898,6 +1905,203 @@ mod tests {
                     "syntax": "lark",
                     "definition": "start: begin_patch hunk+ end_patch"
                 }
+            }],
+            "input": "Patch it."
+        });
+
+        let result = responses_to_chat_completions(input).unwrap();
+        let description = result["tools"][0]["function"]["description"]
+            .as_str()
+            .unwrap();
+        let input_description = result["tools"][0]["function"]["parameters"]["properties"]["input"]
+            ["description"]
+            .as_str()
+            .unwrap();
+
+        assert!(description.contains(r#"{"input":"<raw patch text>"}"#));
+        assert!(description.contains("*** Add File: path/to/new.txt"));
+        assert!(description.contains("*** Update File: path/to/file.txt"));
+        assert!(description.contains("*** Delete File: path/to/old.txt"));
+        assert!(description.contains("*** Move to: new/path.txt"));
+        assert!(description.contains("Original tool definition:"));
+        assert!(description.contains("\"format\":"));
+        assert!(description.contains("\"syntax\":\"lark\""));
+        assert!(input_description.contains("*** Begin Patch"));
+        assert!(input_description.contains("Markdown code fences"));
+    }
+
+    #[test]
+    fn responses_request_to_chat_enriches_exec_description() {
+        let input = json!({
+            "model": "gpt-5.4",
+            "tools": [{
+                "type": "custom",
+                "name": "exec",
+                "description": "Accepts raw JavaScript source text, not JSON.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: SOURCE"
+                }
+            }],
+            "input": "Run code."
+        });
+
+        let result = responses_to_chat_completions(input).unwrap();
+        let description = result["tools"][0]["function"]["description"]
+            .as_str()
+            .unwrap();
+        let input_description = result["tools"][0]["function"]["parameters"]["properties"]["input"]
+            ["description"]
+            .as_str()
+            .unwrap();
+
+        assert!(description.contains(r#"{"input":"<raw JavaScript source>"}"#));
+        assert!(description.contains("const result = await tools.exec_command"));
+        assert!(description.contains("Original tool definition:"));
+        assert!(description
+            .contains("\"description\":\"Accepts raw JavaScript source text, not JSON.\""));
+        assert!(description.contains("\"syntax\":\"lark\""));
+        assert!(input_description.contains("Raw JavaScript source"));
+        assert!(input_description.contains("// @exec"));
+    }
+
+    #[test]
+    fn chat_response_to_responses_extracts_apply_patch_from_patch_alias_and_fence() {
+        let request = json!({
+            "model": "gpt-5.4",
+            "tools": [{"type": "custom", "name": "apply_patch"}],
+            "input": "Patch it."
+        });
+        let context = build_codex_tool_context_from_request(&request);
+        let chat = json!({
+            "id": "chatcmpl_custom",
+            "object": "chat.completion",
+            "created": 123,
+            "model": "gpt-5.4",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_patch",
+                        "type": "function",
+                        "function": {
+                            "name": "apply_patch",
+                            "arguments": "{\"patch\":\"```patch\\n*** Begin Patch\\n*** Update File: hello.txt\\n@@\\n-old\\n+new\\n*** End Patch\\n```\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let result = chat_completion_to_response_with_context(chat, &context).unwrap();
+
+        assert_eq!(
+            result["output"][0]["input"],
+            "*** Begin Patch\n*** Update File: hello.txt\n@@\n-old\n+new\n*** End Patch"
+        );
+    }
+
+    #[test]
+    fn apply_patch_input_extraction_accepts_command_array_wrappers() {
+        let input = custom_tool_input_from_chat_arguments(
+            "apply_patch",
+            r#"{"command":["apply_patch","*** Begin Patch\n*** Delete File: old.txt\n*** End Patch"]}"#,
+        );
+
+        assert_eq!(
+            input,
+            "*** Begin Patch\n*** Delete File: old.txt\n*** End Patch"
+        );
+    }
+
+    #[test]
+    fn chat_response_to_responses_extracts_exec_from_code_alias_and_fence() {
+        let request = json!({
+            "model": "gpt-5.4",
+            "tools": [{"type": "custom", "name": "exec"}],
+            "input": "Run JS."
+        });
+        let context = build_codex_tool_context_from_request(&request);
+        let chat = json!({
+            "id": "chatcmpl_exec",
+            "object": "chat.completion",
+            "created": 123,
+            "model": "gpt-5.4",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_exec",
+                        "type": "function",
+                        "function": {
+                            "name": "exec",
+                            "arguments": "{\"code\":\"```js\\nconst result = await tools.exec_command({cmd: \\\"pwd\\\"});\\ntext(result.output);\\n```\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+
+        let result = chat_completion_to_response_with_context(chat, &context).unwrap();
+
+        assert_eq!(result["output"][0]["type"], "custom_tool_call");
+        assert_eq!(result["output"][0]["name"], "exec");
+        assert_eq!(
+            result["output"][0]["input"],
+            "const result = await tools.exec_command({cmd: \"pwd\"});\ntext(result.output);"
+        );
+    }
+
+    #[test]
+    fn responses_request_to_chat_maps_custom_tool_output_as_plain_output() {
+        let input = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {
+                    "type": "custom_tool_call",
+                    "call_id": "call_patch",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_patch",
+                    "output": "Success. Updated the following files:\nA hello.txt\n"
+                }
+            ]
+        });
+
+        let result = responses_to_chat_completions(input).unwrap();
+        let messages = result["messages"].as_array().unwrap();
+
+        assert_eq!(messages[0]["role"], "assistant");
+        assert_eq!(
+            messages[0]["tool_calls"][0]["function"]["name"],
+            "apply_patch"
+        );
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(
+            messages[1]["content"],
+            "Success. Updated the following files:\nA hello.txt\n"
+        );
+    }
+
+    #[test]
+    fn responses_request_to_chat_preserves_custom_tool_metadata_in_description() {
+        let input = json!({
+            "model": "gpt-5.4",
+            "tools": [{
+                "type": "custom",
+                "name": "freeform",
+                "description": "Accepts a raw payload.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: payload"
+                }
             }]
         });
 
@@ -1906,7 +2110,8 @@ mod tests {
             .as_str()
             .unwrap();
 
-        assert!(description.starts_with("Original tool definition:"));
+        assert!(description.contains(r#"{"input":"<raw tool input>"}"#));
+        assert!(description.contains("Original tool definition:"));
         assert!(!description.contains("Original Codex tool definition"));
         assert!(description.contains("\"type\":\"custom\""));
         assert!(description.contains("\"format\":"));
