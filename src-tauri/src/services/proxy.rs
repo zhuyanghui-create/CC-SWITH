@@ -5442,8 +5442,12 @@ requires_openai_auth = true
             restored.contains("model_catalog_json"),
             "restore must preserve the model_catalog_json pointer, got:\n{restored}"
         );
-        assert!(
-            restored.contains(pointer.as_str()),
+        let restored_doc: toml::Value = toml::from_str(&restored).expect("parse restored config");
+        assert_eq!(
+            restored_doc
+                .get("model_catalog_json")
+                .and_then(|value| value.as_str()),
+            Some(pointer.as_str()),
             "restored pointer must still reference the cc-switch generated catalog file"
         );
     }
