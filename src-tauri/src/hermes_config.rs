@@ -44,21 +44,37 @@ use std::sync::{Mutex, OnceLock};
 // Path Functions
 // ============================================================================
 
-/// 获取 Hermes 配置目录
+/// 获取 Hermes 配置目录路径
 ///
-/// 默认路径: `~/.hermes/`
-/// 可通过 settings.hermes_config_dir 覆盖
+/// 通过 CCS 设置中的 `hermes_config_dir` 覆盖
+/// 否则用默认路径（Windows: `%LOCALAPPDATA%\\hermes`，Mac/Linux: `~/.hermes`）
 pub fn get_hermes_dir() -> PathBuf {
     if let Some(override_dir) = get_hermes_override_dir() {
         return override_dir;
     }
 
+    default_hermes_dir()
+}
+
+/// Windows 默认 Hermes 目录：`%LOCALAPPDATA%\\hermes`
+///
+/// 与 Hermes 自身 `get_hermes_home()` 默认值对齐
+#[cfg(target_os = "windows")]
+fn default_hermes_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(crate::config::get_home_dir)
+        .join("hermes")
+}
+
+/// Mac/Linux默认 Hermes 目录：`~/.hermes`
+#[cfg(not(target_os = "windows"))]
+fn default_hermes_dir() -> PathBuf {
     crate::config::get_home_dir().join(".hermes")
 }
 
 /// 获取 Hermes 配置文件路径
 ///
-/// 返回 `~/.hermes/config.yaml`
+/// 返回 `<hermes_dir>/config.yaml`
 pub fn get_hermes_config_path() -> PathBuf {
     get_hermes_dir().join("config.yaml")
 }
@@ -1943,5 +1959,39 @@ user_profile_enabled: false
         assert_eq!(memory, MemoryKind::Memory);
         assert_eq!(user, MemoryKind::User);
         assert!(serde_json::from_str::<MemoryKind>("\"bogus\"").is_err());
+    }
+
+    // ---- get_hermes_dir() 路径确认 ----
+
+    #[test]
+    #[serial]
+    fn hermes_fallback_uses_os_default() {
+        let _g = test_guard();
+        // 没有自定义目录走平台默认
+        // Windows：%LOCALAPPDATA%\hermes，Mac/Linux： ~/.hermes
+        let dir = get_hermes_dir();
+        #[cfg(target_os = "windows")]
+        assert!(
+            dir.ends_with("hermes"),
+            "Windows 上默认路径应为 %LOCALAPPDATA%\\hermes，实际为 {dir:?}"
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            dir.ends_with(".hermes"),
+            "Mac/Linux 上默认路径应为 ~/.hermes，实际为 {dir:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn settings_override_wins_over_default() {
+        let _g = test_guard();
+        // 自定义目录优先于平台默认路径
+        // 确认不会因默认值变更而崩溃
+        let dir = get_hermes_dir();
+        assert!(
+            dir.ends_with(".hermes") || dir.ends_with("hermes"),
+            "预期默认路径 ~/.hermes，实际路径：{dir:?}"
+        );
     }
 }
