@@ -199,6 +199,8 @@ export function ProviderCard({
     TEMPLATE_TYPES.OFFICIAL_SUBSCRIPTION;
   const officialSubscriptionEnabled =
     supportsOfficialSubscription && usageEnabled && isOfficialSubscriptionUsage;
+  const officialSubscriptionDisplayMode =
+    provider.meta?.usage_script?.quotaDisplayMode;
   const isOfficialBlockedByProxy =
     isProxyTakeover && (provider.category === "official" || isOfficial);
   const isCopilot =
@@ -245,7 +247,11 @@ export function ProviderCard({
   const isTokenPlan =
     provider.meta?.usage_script?.templateType === "token_plan";
   const hasMultiplePlans =
-    usage?.success && usage.data && usage.data.length > 1 && !isTokenPlan;
+    usage?.success &&
+    usage.data &&
+    usage.data.length > 1 &&
+    !isTokenPlan &&
+    !isOfficialSubscriptionUsage;
 
   const [isExpanded, setIsExpanded] = useState(false);
 
@@ -474,6 +480,7 @@ export function ProviderCard({
                   meta={provider.meta}
                   inline={true}
                   isCurrent={isCurrent}
+                  displayMode={officialSubscriptionDisplayMode}
                 />
               ) : isOfficial ? (
                 officialSubscriptionEnabled ? (
@@ -484,6 +491,7 @@ export function ProviderCard({
                     autoQueryInterval={
                       provider.meta?.usage_script?.autoQueryInterval ?? 0
                     }
+                    displayMode={officialSubscriptionDisplayMode}
                   />
                 ) : null
               ) : hasMultiplePlans ? (
